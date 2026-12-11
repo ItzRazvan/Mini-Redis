@@ -212,14 +212,14 @@ impl Redis {
             })
     }
 
-    fn lpush(&mut self, key: &str, new_value: &str) -> Result<Vec<String>, DbError> {
+    fn lpush(&mut self, key: &str, new_value: &str) -> Result<usize, DbError> {
         self.delete_expired();
         self.db
             .get_mut(key)
             .map_or(Err(DbError::Missing), |entry| match &mut entry.value {
                 Value::List(value) => {
                     value.insert(0, new_value.to_string());
-                    Ok(value.clone())
+                    Ok(value.len())
                 }
                 _ => Err(DbError::WrongType),
             })
