@@ -10,7 +10,7 @@ enum Ttl {
 }
 
 impl std::fmt::Display for Ttl {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Ttl::Missing => write!(f, "missing"),
             Ttl::Persistent => write!(f, "persistent"),
@@ -28,12 +28,12 @@ enum Result {
 }
 
 impl fmt::Display for Result {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Result::Ok => write!(f, "ok"),
-            Result::NotInteger => write!(f, "not integer"),
-            Result::NotList => write!(f, "not list"),
-            Result::Missing => write!(f, "missing"),
+            Result::NotInteger => write!(f, "Not a integer"),
+            Result::NotList => write!(f, "Not a list"),
+            Result::Missing => write!(f, "Record doesn't exist"),
             Result::Ttl(ttl) => write!(f, "{ttl}"),
         }
     }
@@ -192,19 +192,25 @@ impl Redis {
     }
 }
 
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self {
+            Value::String(value) => write!(f, "{value}"),
+            Value::Integer(value) => write!(f, "{value}"),
+            Value::List(value) => write!(f, "{value:?}"),
+        }
+    }
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} | expires in: {}", self.value, self.ttl())
+    }
+}
+
 fn print_redis(redis: &Redis, key: &str) {
     match redis.get(key) {
-        Some(entry) => match &entry.value {
-            Value::String(value) => {
-                println!("{} | expires in: {}", value, entry.ttl());
-            }
-            Value::Integer(value) => {
-                println!("{} | expires in: {}", value, entry.ttl());
-            }
-            Value::List(value) => {
-                println!("{:?} | expires in: {}", value, entry.ttl());
-            }
-        },
+        Some(entry) => println!("{}", entry),
         None => println!("Key doesn't exist"),
     }
 }
@@ -212,17 +218,7 @@ fn print_redis(redis: &Redis, key: &str) {
 fn print_all_redis(redis: &Redis) {
     println!("All Records:");
     for (key, entry) in redis.get_all() {
-        match &entry.value {
-            Value::String(value) => {
-                println!("{}: {} | expires in: {}", key, value, entry.ttl());
-            }
-            Value::Integer(value) => {
-                println!("{}: {} | expires in: {}", key, value, entry.ttl());
-            }
-            Value::List(value) => {
-                println!("{}: {:?} | expires in: {}", key, value, entry.ttl());
-            }
-        }
+        println!("{}: {}", key, entry);
     }
 }
 
@@ -252,6 +248,7 @@ fn main() {
 
     redis.incr("varsta");
     redis.lpush("map", "Salut2");
+    println!("{}", redis.lpush("varsta", "Salut"));
 
     print_all_redis(&redis);
 
