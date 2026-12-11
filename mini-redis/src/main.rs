@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::error::Error;
 use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,10 +18,32 @@ impl std::fmt::Display for Ttl {
     }
 }
 
+#[derive(Debug)]
 enum DbError {
     WrongType,
     Missing,
+    NegativeExpirationTime,
 }
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::Missing => write!(f, "ERR Entry does not exist"),
+            DbError::WrongType => {
+                write!(
+                    f,
+                    "ERR Operation against a key holding the wrong kind of value"
+                )
+            }
+            DbError::NegativeExpirationTime => write!(
+                f,
+                "ERR Tried to set a negative expiration time for an entry"
+            ),
+        }
+    }
+}
+
+impl Error for DbError {}
 
 enum Value {
     String(String),
@@ -58,6 +81,16 @@ impl From<Vec<&str>> for Value {
     }
 }
 
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self {
+            Value::String(value) => write!(f, "{value}"),
+            Value::Integer(value) => write!(f, "{value}"),
+            Value::List(value) => write!(f, "{value:?}"),
+        }
+    }
+}
+
 struct Entry {
     value: Value,
     expires_at: Option<Instant>,
@@ -83,6 +116,12 @@ impl Entry {
     }
 }
 
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} | expires in: {}", self.value, self.ttl())
+    }
+}
+
 struct Redis {
     db: HashMap<String, Entry>,
 }
@@ -102,6 +141,9 @@ impl Redis {
         expires_in: Option<f64>,
     ) -> Result<bool, DbError> {
         self.delete_expired();
+        if matches!(expires_in, Some(v) if v < 0.0) {
+            return Err(DbError::NegativeExpirationTime);
+        }
         Ok(self
             .db
             .insert(
@@ -121,13 +163,12 @@ impl Redis {
             .ok_or(DbError::Missing)
     }
 
-    fn get_all(&self) -> Result<Vec<(&str, &Entry)>, DbError> {
-        Ok(self
-            .db
+    fn get_all(&self) -> Vec<(&str, &Entry)> {
+        self.db
             .iter()
             .filter(|(_, entry)| !entry.is_expired())
             .map(|(key, entry)| (key.as_str(), entry))
-            .collect())
+            .collect()
     }
 
     fn del(&mut self, key: &str) -> Result<bool, DbError> {
@@ -135,8 +176,8 @@ impl Redis {
         self.db.remove(key).map(|_| true).ok_or(DbError::Missing)
     }
 
-    fn len(&self) -> Result<usize, DbError> {
-        Ok(self.db.values().filter(|entry| !entry.is_expired()).count())
+    fn len(&self) -> usize {
+        self.db.values().filter(|entry| !entry.is_expired()).count()
     }
 
     fn set_expire(&mut self, key: &str, expire_in: f64) -> Result<bool, DbError> {
@@ -185,36 +226,6 @@ impl Redis {
     }
 }
 
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self {
-            Value::String(value) => write!(f, "{value}"),
-            Value::Integer(value) => write!(f, "{value}"),
-            Value::List(value) => write!(f, "{value:?}"),
-        }
-    }
-}
-
-impl fmt::Display for Entry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} | expires in: {}", self.value, self.ttl())
-    }
-}
-
-impl fmt::Display for DbError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DbError::Missing => write!(f, "ERR Entry does not exist"),
-            DbError::WrongType => {
-                write!(
-                    f,
-                    "ERR Operation against a key holding the wrong kind of value"
-                )
-            }
-        }
-    }
-}
-
 fn print_redis(redis: &Redis, key: &str) {
     match redis.get(key) {
         Ok(entry) => println!("{entry}"),
@@ -224,13 +235,8 @@ fn print_redis(redis: &Redis, key: &str) {
 
 fn print_all_redis(redis: &Redis) {
     println!("All Records:");
-    match redis.get_all() {
-        Ok(records) => {
-            for (key, entry) in records {
-                println!("{key}: {entry}");
-            }
-        }
-        Err(err) => println!("{err}"),
+    for (key, entry) in redis.get_all() {
+        println!("{key}: {entry}");
     }
 }
 
@@ -271,8 +277,10 @@ fn main() {
 
     print_all_redis(&redis);
 
-    match redis.len() {
-        Ok(len) => println!("len: {len}"),
-        Err(err) => println!("len: {err}"),
+    match redis.set("varsta2", 18, Some(-1.0)) {
+        Ok(res) => println!("{res}"),
+        Err(err) => println!("{err}"),
     }
+
+    println!("{}", redis.len());
 }
