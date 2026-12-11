@@ -4,7 +4,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 enum Ttl {
-    Missing,
     Persistent,
     Seconds(f64),
 }
@@ -12,31 +11,15 @@ enum Ttl {
 impl std::fmt::Display for Ttl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Ttl::Missing => write!(f, "missing"),
             Ttl::Persistent => write!(f, "persistent"),
             Ttl::Seconds(seconds) => write!(f, "{:.2}s", seconds),
         }
     }
 }
 
-enum Result {
-    Ok,
-    NotInteger,
-    NotList,
+enum DbError {
+    WrongType,
     Missing,
-    Ttl(Ttl),
-}
-
-impl fmt::Display for Result {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Result::Ok => write!(f, "ok"),
-            Result::NotInteger => write!(f, "Not a integer"),
-            Result::NotList => write!(f, "Not a list"),
-            Result::Missing => write!(f, "Record doesn't exist"),
-            Result::Ttl(ttl) => write!(f, "{ttl}"),
-        }
-    }
 }
 
 enum Value {
@@ -88,14 +71,14 @@ impl Entry {
         }
     }
 
-    fn ttl(&self) -> Result {
+    fn ttl(&self) -> Ttl {
         match self.expires_at {
-            Some(deadline) => Result::Ttl(Ttl::Seconds(
+            Some(deadline) => Ttl::Seconds(
                 deadline
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64(),
-            )),
-            None => Result::Ttl(Ttl::Persistent),
+            ),
+            None => Ttl::Persistent,
         }
     }
 }
@@ -112,9 +95,15 @@ impl Redis {
         self.db.retain(|_, entry| !entry.is_expired());
     }
 
-    fn set<T: Into<Value>>(&mut self, key: &str, value: T, expires_in: Option<f64>) -> bool {
+    fn set<T: Into<Value>>(
+        &mut self,
+        key: &str,
+        value: T,
+        expires_in: Option<f64>,
+    ) -> Result<bool, DbError> {
         self.delete_expired();
-        self.db
+        Ok(self
+            .db
             .insert(
                 key.to_string(),
                 Entry {
@@ -122,74 +111,77 @@ impl Redis {
                     expires_at: expires_in.map(|s| Instant::now() + Duration::from_secs_f64(s)),
                 },
             )
-            .is_none()
+            .is_none())
     }
 
-    fn get(&self, key: &str) -> Option<&Entry> {
-        self.db.get(key).filter(|entry| !entry.is_expired())
-    }
-
-    fn get_all(&self) -> Vec<(&str, &Entry)> {
+    fn get(&self, key: &str) -> Result<&Entry, DbError> {
         self.db
+            .get(key)
+            .filter(|entry| !entry.is_expired())
+            .ok_or(DbError::Missing)
+    }
+
+    fn get_all(&self) -> Result<Vec<(&str, &Entry)>, DbError> {
+        Ok(self
+            .db
             .iter()
             .filter(|(_, entry)| !entry.is_expired())
             .map(|(key, entry)| (key.as_str(), entry))
-            .collect()
+            .collect())
     }
 
-    fn del(&mut self, key: &str) -> bool {
+    fn del(&mut self, key: &str) -> Result<bool, DbError> {
         self.delete_expired();
-        self.db.remove(key).is_some()
+        self.db.remove(key).map(|_| true).ok_or(DbError::Missing)
     }
 
-    fn len(&self) -> usize {
-        self.db.values().filter(|entry| !entry.is_expired()).count()
+    fn len(&self) -> Result<usize, DbError> {
+        Ok(self.db.values().filter(|entry| !entry.is_expired()).count())
     }
 
-    fn set_expire(&mut self, key: &str, expire_in: f64) -> bool {
+    fn set_expire(&mut self, key: &str, expire_in: f64) -> Result<bool, DbError> {
         self.delete_expired();
         self.db
             .get_mut(key)
             .map(|entry| {
                 entry.expires_at = Some(Instant::now() + Duration::from_secs_f64(expire_in))
             })
-            .is_some()
+            .map(|_| true)
+            .ok_or(DbError::Missing)
     }
 
-    fn ttl(&self, key: &str) -> Result {
+    fn ttl(&self, key: &str) -> Result<Ttl, DbError> {
         self.db
             .get(key)
             .filter(|entry| !entry.is_expired())
             .map(|entry| entry.ttl())
-            .unwrap_or(Result::Ttl(Ttl::Missing))
+            .ok_or(DbError::Missing)
     }
 
-    fn incr(&mut self, key: &str) -> Result {
+    fn incr(&mut self, key: &str) -> Result<i64, DbError> {
         self.delete_expired();
         self.db
             .get_mut(key)
-            .map(|entry| match &mut entry.value {
+            .map_or(Err(DbError::Missing), |entry| match &mut entry.value {
                 Value::Integer(value) => {
                     *value += 1;
-                    Result::Ok
+                    Ok(*value)
                 }
-                _ => Result::NotInteger,
+                _ => Err(DbError::WrongType),
             })
-            .unwrap_or(Result::Missing)
     }
 
-    fn lpush(&mut self, key: &str, new_value: &str) -> Result {
+    fn lpush(&mut self, key: &str, new_value: &str) -> Result<Vec<String>, DbError> {
         self.delete_expired();
         self.db
             .get_mut(key)
-            .map(|entry| match &mut entry.value {
+            .map_or(Err(DbError::Missing), |entry| match &mut entry.value {
                 Value::List(value) => {
                     value.insert(0, new_value.to_string());
-                    Result::Ok
+                    Ok(value.clone())
                 }
-                _ => Result::NotList,
+                _ => Err(DbError::WrongType),
             })
-            .unwrap_or(Result::Missing)
     }
 }
 
@@ -209,49 +201,78 @@ impl fmt::Display for Entry {
     }
 }
 
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::Missing => write!(f, "ERR Entry does not exist"),
+            DbError::WrongType => {
+                write!(
+                    f,
+                    "ERR Operation against a key holding the wrong kind of value"
+                )
+            }
+        }
+    }
+}
+
 fn print_redis(redis: &Redis, key: &str) {
     match redis.get(key) {
-        Some(entry) => println!("{}", entry),
-        None => println!("Key doesn't exist"),
+        Ok(entry) => println!("{entry}"),
+        Err(err) => println!("{err}"),
     }
 }
 
 fn print_all_redis(redis: &Redis) {
     println!("All Records:");
-    for (key, entry) in redis.get_all() {
-        println!("{}: {}", key, entry);
+    match redis.get_all() {
+        Ok(records) => {
+            for (key, entry) in records {
+                println!("{key}: {entry}");
+            }
+        }
+        Err(err) => println!("{err}"),
     }
 }
 
 fn main() {
     let mut redis: Redis = Redis::new();
-    redis.set("name", "Razvan", None);
-    redis.set("varsta", 18, None);
+    let _ = redis.set("name", "Razvan", None);
+    let _ = redis.set("varsta", 18, None);
 
     print_redis(&redis, "name");
 
-    redis.del("name");
-    redis.set("cine", "Razvan", Some(2.0));
+    let _ = redis.del("name");
+    let _ = redis.set("cine", "Razvan", Some(2.0));
 
     thread::sleep(Duration::from_millis(500));
     print_all_redis(&redis);
 
-    redis.set_expire("cine", 1.7);
+    let _ = redis.set_expire("cine", 1.7);
     print_all_redis(&redis);
 
-    println!("ttl: {}", redis.ttl("cine"));
+    match redis.ttl("cine") {
+        Ok(ttl) => println!("ttl: {ttl}"),
+        Err(err) => println!("ttl: {err}"),
+    }
 
     thread::sleep(Duration::from_millis(2000));
     print_all_redis(&redis);
 
-    redis.set("map", vec!["Salut", "Sunt", "Razvan"], None);
+    let _ = redis.set("map", vec!["Salut", "Sunt", "Razvan"], None);
     print_all_redis(&redis);
 
-    redis.incr("varsta");
-    redis.lpush("map", "Salut2");
-    println!("{}", redis.lpush("varsta", "Salut"));
+    let _ = redis.incr("varsta");
+    let _ = redis.lpush("map", "Salut2");
+
+    match redis.lpush("varsta", "Salut") {
+        Ok(res) => println!("{res:?}"),
+        Err(err) => println!("{err}"),
+    }
 
     print_all_redis(&redis);
 
-    println!("{}", redis.len());
+    match redis.len() {
+        Ok(len) => println!("len: {len}"),
+        Err(err) => println!("len: {err}"),
+    }
 }
