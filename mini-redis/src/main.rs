@@ -159,6 +159,7 @@ impl Redis {
     fn ttl(&self, key: &str) -> Result {
         self.db
             .get(key)
+            .filter(|entry| !entry.is_expired())
             .map(|entry| entry.ttl())
             .unwrap_or(Result::Ttl(Ttl::Missing))
     }
