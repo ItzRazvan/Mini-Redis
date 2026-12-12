@@ -192,11 +192,7 @@ impl Redis {
     }
 
     fn ttl(&self, key: &str) -> Result<Ttl, DbError> {
-        self.db
-            .get(key)
-            .filter(|entry| !entry.is_expired())
-            .map(|entry| entry.ttl())
-            .ok_or(DbError::Missing)
+        Ok(self.get(key)?.ttl())
     }
 
     fn incr(&mut self, key: &str) -> Result<i64, DbError> {
