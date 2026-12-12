@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::num::ParseFloatError;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,17 @@ enum DbError {
     WrongType,
     Missing,
     NegativeExpirationTime,
+    UnknownCommand,
+    WrongArity,
+    InvalidFloat(ParseFloatError),
+}
+
+impl Error for DbError {}
+
+impl From<ParseFloatError> for DbError {
+    fn from(err: ParseFloatError) -> Self {
+        DbError::InvalidFloat(err)
+    }
 }
 
 impl fmt::Display for DbError {
@@ -39,11 +51,12 @@ impl fmt::Display for DbError {
                 f,
                 "ERR Tried to set a negative expiration time for an entry"
             ),
+            DbError::UnknownCommand => write!(f, "ERR Unknown command"),
+            DbError::WrongArity => write!(f, "ERR Wrong number of arguments"),
+            DbError::InvalidFloat(e) => write!(f, "ERR Invalid Float: {e}"),
         }
     }
 }
-
-impl Error for DbError {}
 
 enum Value {
     String(String),
@@ -91,6 +104,27 @@ impl fmt::Display for Value {
     }
 }
 
+impl Value {
+    fn parse(input: &str) -> Self {
+        if input.starts_with('[') && input.ends_with(']') {
+            let inner = &input[1..input.len() - 1];
+
+            let values: Vec<String> = inner
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .collect();
+
+            return Value::List(values);
+        }
+
+        if let Ok(number) = input.parse::<i64>() {
+            return Value::Integer(number);
+        }
+
+        Value::String(input.to_string())
+    }
+}
+
 struct Entry {
     value: Value,
     expires_at: Option<Instant>,
@@ -128,6 +162,19 @@ impl fmt::Display for Entry {
 
 struct Redis {
     db: HashMap<String, Entry>,
+}
+
+trait ToRedisString {
+    fn to_redis_string(&self) -> String;
+}
+
+impl<'a> ToRedisString for Vec<(&'a str, &'a Entry)> {
+    fn to_redis_string(&self) -> String {
+        self.iter()
+            .map(|(key, entry)| format!("{}: {}", key, entry.value))
+            .collect::<Vec<String>>()
+            .join("\n")
+    }
 }
 
 impl Redis {
@@ -220,63 +267,94 @@ impl Redis {
                 _ => Err(DbError::WrongType),
             })
     }
-}
 
-fn print_redis(redis: &Redis, key: &str) {
-    match redis.get(key) {
-        Ok(entry) => println!("{entry}"),
-        Err(err) => println!("{err}"),
+    pub fn execute(&mut self, input: &str) -> Result<String, DbError> {
+        let parts: Vec<&str> = input.split_whitespace().collect();
+        if parts.is_empty() {
+            return Err(DbError::UnknownCommand);
+        }
+        let cmd = parts[0].to_ascii_uppercase();
+        match cmd.as_str() {
+            "SET" => match parts[1..] {
+                [key, val] => {
+                    self.set(key, Value::parse(val), None)?;
+                    Ok("Ok".to_string())
+                }
+                [key, val, ttl] => {
+                    self.set(key, Value::parse(val), Some(ttl.parse::<f64>()?))?;
+                    Ok("Ok".to_string())
+                }
+                _ => Err(DbError::WrongArity),
+            },
+            "GET" => match parts[1..] {
+                [key] => Ok(self.get(key)?.value.to_string()),
+                _ => Err(DbError::WrongArity),
+            },
+            "GET_ALL" => match parts[1..] {
+                [] => Ok(self.get_all().to_redis_string()),
+                _ => Err(DbError::WrongArity),
+            },
+            "DEL" => match parts[1..] {
+                [key] => {
+                    self.del(key)?;
+                    Ok("Ok".to_string())
+                }
+                _ => Err(DbError::WrongArity),
+            },
+            "LEN" => match parts[1..] {
+                [] => Ok(self.len().to_string()),
+                _ => Err(DbError::WrongArity),
+            },
+            "SET_EXPIRE" => match parts[1..] {
+                [key, val] => {
+                    self.set_expire(key, val.parse::<f64>()?)?;
+                    Ok("Ok".to_string())
+                }
+                _ => Err(DbError::WrongArity),
+            },
+            "TTL" => match parts[1..] {
+                [key] => Ok(self.ttl(key)?.to_string()),
+                _ => Err(DbError::WrongArity),
+            },
+            "INCR" => match parts[1..] {
+                [key] => Ok(self.incr(key)?.to_string()),
+                _ => Err(DbError::WrongArity),
+            },
+            "LPUSH" => match parts[1..] {
+                [key, val] => Ok(self.lpush(key, val)?.to_string()),
+                _ => Err(DbError::WrongArity),
+            },
+            _ => Err(DbError::UnknownCommand),
+        }
     }
 }
 
-fn print_all_redis(redis: &Redis) {
-    println!("All Records:");
-    for (key, entry) in redis.get_all() {
-        println!("{key}: {entry}");
+fn run(redis: &mut Redis, command: &str) {
+    match redis.execute(command) {
+        Ok(result) => println!("> {}\n{}", command, result),
+        Err(err) => println!("> {}\n {}", command, err),
     }
 }
 
 fn main() {
-    let mut redis: Redis = Redis::new();
-    let _ = redis.set("name", "Razvan", None);
-    let _ = redis.set("varsta", 18, None);
+    let mut redis = Redis::new();
 
-    print_redis(&redis, "name");
+    run(&mut redis, "SET name Razvan");
+    run(&mut redis, "SET varsta 18");
+    run(&mut redis, "GET name");
+    run(&mut redis, "DEL name");
+    run(&mut redis, "SET cine Razvan 2");
 
-    let _ = redis.del("name");
-    let _ = redis.set("cine", "Razvan", Some(2.0));
+    thread::sleep(Duration::from_millis(520));
+    run(&mut redis, "TTL cine");
 
-    thread::sleep(Duration::from_millis(500));
-    print_all_redis(&redis);
-
-    let _ = redis.set_expire("cine", 1.7);
-    print_all_redis(&redis);
-
-    match redis.ttl("cine") {
-        Ok(ttl) => println!("ttl: {ttl}"),
-        Err(err) => println!("ttl: {err}"),
-    }
-
-    thread::sleep(Duration::from_millis(2000));
-    print_all_redis(&redis);
-
-    let _ = redis.set("map", vec!["Salut", "Sunt", "Razvan"], None);
-    print_all_redis(&redis);
-
-    let _ = redis.incr("varsta");
-    let _ = redis.lpush("map", "Salut2");
-
-    match redis.lpush("varsta", "Salut") {
-        Ok(res) => println!("{res:?}"),
-        Err(err) => println!("{err}"),
-    }
-
-    print_all_redis(&redis);
-
-    match redis.set("varsta2", 18, Some(-1.0)) {
-        Ok(res) => println!("{res}"),
-        Err(err) => println!("{err}"),
-    }
-
-    println!("{}", redis.len());
+    run(&mut redis, "GET_ALL");
+    run(&mut redis, "SET map [\"Salut\",\"Sunt\",\"Razvan\"]");
+    run(&mut redis, "GET_ALL");
+    run(&mut redis, "INCR varsta");
+    run(&mut redis, "LPUSH map Salut2");
+    run(&mut redis, "LPUSH varsta Salut");
+    run(&mut redis, "GET_ALL");
+    run(&mut redis, "SET varsta2 10 -1");
+    run(&mut redis, "GET_ALL");
 }
