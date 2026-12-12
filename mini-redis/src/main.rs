@@ -108,6 +108,9 @@ impl Value {
     fn parse(input: &str) -> Self {
         if input.starts_with('[') && input.ends_with(']') {
             let inner = &input[1..input.len() - 1];
+            if inner.is_empty() {
+                return Value::List([].to_vec());
+            }
 
             let values: Vec<String> = inner
                 .split(',')
@@ -287,7 +290,13 @@ impl Redis {
                 _ => Err(DbError::WrongArity),
             },
             "GET" => match parts[1..] {
-                [key] => Ok(self.get(key)?.value.to_string()),
+                [key] => {
+                    let respone: String = self.get(key)?.value.to_string();
+                    if respone == "" {
+                        return Ok("(empty)".to_string());
+                    }
+                    Ok(respone.to_string())
+                }
                 _ => Err(DbError::WrongArity),
             },
             "GET_ALL" => match parts[1..] {
