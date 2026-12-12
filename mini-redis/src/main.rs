@@ -114,6 +114,10 @@ impl Entry {
             None => Ttl::Persistent,
         }
     }
+
+    fn deadline_from_f64(deadline: f64) -> Result<Duration, DbError> {
+        Duration::try_from_secs_f64(deadline).map_err(|_| DbError::NegativeExpirationTime)
+    }
 }
 
 impl fmt::Display for Entry {
@@ -141,16 +145,16 @@ impl Redis {
         expires_in: Option<f64>,
     ) -> Result<bool, DbError> {
         self.delete_expired();
-        if matches!(expires_in, Some(v) if v < 0.0) {
-            return Err(DbError::NegativeExpirationTime);
-        }
         Ok(self
             .db
             .insert(
                 key.to_string(),
                 Entry {
                     value: value.into(),
-                    expires_at: expires_in.map(|s| Instant::now() + Duration::from_secs_f64(s)),
+                    expires_at: expires_in
+                        .map(Entry::deadline_from_f64)
+                        .transpose()?
+                        .map(|d| Instant::now() + d),
                 },
             )
             .is_none())
@@ -182,13 +186,9 @@ impl Redis {
 
     fn set_expire(&mut self, key: &str, expire_in: f64) -> Result<bool, DbError> {
         self.delete_expired();
-        self.db
-            .get_mut(key)
-            .map(|entry| {
-                entry.expires_at = Some(Instant::now() + Duration::from_secs_f64(expire_in))
-            })
-            .map(|_| true)
-            .ok_or(DbError::Missing)
+        let entry = self.db.get_mut(key).ok_or(DbError::Missing)?;
+        entry.expires_at = Some(Instant::now() + Entry::deadline_from_f64(expire_in)?);
+        Ok(true)
     }
 
     fn ttl(&self, key: &str) -> Result<Ttl, DbError> {
