@@ -278,13 +278,17 @@ impl Redis {
         }
         let cmd = parts[0].to_ascii_uppercase();
         match cmd.as_str() {
-            "SET" => match parts[1..] {
-                [key, val] => {
-                    self.set(key, Value::parse(val), None)?;
+            "SET" => match parts.as_slice() {
+                [_, key, middle @ .., ttl] if ttl.parse::<f64>().is_ok() => {
+                    self.set(
+                        key,
+                        Value::parse(middle.join(" ").as_str()),
+                        Some(ttl.parse::<f64>()?),
+                    )?;
                     Ok("Ok".to_string())
                 }
-                [key, val, ttl] => {
-                    self.set(key, Value::parse(val), Some(ttl.parse::<f64>()?))?;
+                [_, key, rest @ ..] if !rest.is_empty() => {
+                    self.set(key, Value::parse(rest.join(" ").as_str()), None)?;
                     Ok("Ok".to_string())
                 }
                 _ => Err(DbError::WrongArity),
@@ -292,7 +296,7 @@ impl Redis {
             "GET" => match parts[1..] {
                 [key] => {
                     let respone: String = self.get(key)?.value.to_string();
-                    if respone == "" {
+                    if respone.is_empty() {
                         return Ok("(empty)".to_string());
                     }
                     Ok(respone.to_string())
@@ -358,7 +362,7 @@ fn main() {
     run(&mut redis, "TTL cine");
 
     run(&mut redis, "GET_ALL");
-    run(&mut redis, "SET map [\"Salut\",\"Sunt\",\"Razvan\"]");
+    run(&mut redis, "SET map [\"Salut\" ,\"Sunt\" ,\"Razvan\"]");
     run(&mut redis, "GET_ALL");
     run(&mut redis, "INCR varsta");
     run(&mut redis, "LPUSH map Salut2");
