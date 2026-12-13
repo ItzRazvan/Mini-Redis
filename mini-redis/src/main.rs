@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::io;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::num::ParseFloatError;
-use std::thread;
+use std::str::Utf8Error;
 use std::time::{Duration, Instant};
 
 enum Ttl {
@@ -27,6 +30,8 @@ enum DbError {
     UnknownCommand,
     WrongArity,
     InvalidFloat(ParseFloatError),
+    ConnectionError(io::Error),
+    InvalidByteSequence(Utf8Error),
 }
 
 impl Error for DbError {}
@@ -34,6 +39,18 @@ impl Error for DbError {}
 impl From<ParseFloatError> for DbError {
     fn from(err: ParseFloatError) -> Self {
         DbError::InvalidFloat(err)
+    }
+}
+
+impl From<io::Error> for DbError {
+    fn from(err: io::Error) -> Self {
+        DbError::ConnectionError(err)
+    }
+}
+
+impl From<Utf8Error> for DbError {
+    fn from(err: Utf8Error) -> Self {
+        DbError::InvalidByteSequence(err)
     }
 }
 
@@ -53,7 +70,9 @@ impl fmt::Display for DbError {
             ),
             DbError::UnknownCommand => write!(f, "ERR Unknown command"),
             DbError::WrongArity => write!(f, "ERR Wrong number of arguments"),
-            DbError::InvalidFloat(e) => write!(f, "ERR Invalid Float: {e}"),
+            DbError::InvalidFloat(e) => write!(f, "ERR Invalid float: {e}"),
+            DbError::ConnectionError(e) => write!(f, "ERR Connection error: {e}"),
+            DbError::InvalidByteSequence(e) => write!(f, "ERR Invalide byte sequence: {e}"),
         }
     }
 }
@@ -279,20 +298,21 @@ impl Redis {
         let cmd = parts[0].to_ascii_uppercase();
         match cmd.as_str() {
             "SET" => match parts.as_slice() {
-                [_, key, middle @ .., ttl] if ttl.parse::<f64>().is_ok() => {
+                [_, key, middle @ .., ttl] if !middle.is_empty() && ttl.parse::<f64>().is_ok() => {
                     self.set(
                         key,
-                        Value::parse(middle.join(" ").as_str()),
+                        Value::parse(&middle.join(" ")),
                         Some(ttl.parse::<f64>()?),
                     )?;
                     Ok("Ok".to_string())
                 }
                 [_, key, rest @ ..] if !rest.is_empty() => {
-                    self.set(key, Value::parse(rest.join(" ").as_str()), None)?;
+                    self.set(key, Value::parse(&rest.join(" ")), None)?;
                     Ok("Ok".to_string())
                 }
                 _ => Err(DbError::WrongArity),
             },
+
             "GET" => match parts[1..] {
                 [key] => {
                     let respone: String = self.get(key)?.value.to_string();
@@ -340,34 +360,72 @@ impl Redis {
             _ => Err(DbError::UnknownCommand),
         }
     }
+
+    pub fn execute_and_format(&mut self, input: &str) -> Result<String, DbError> {
+        self.execute(input).map(|res| format!("{res}\n> "))
+    }
 }
 
-fn run(redis: &mut Redis, command: &str) {
-    match redis.execute(command) {
-        Ok(result) => println!("> {}\n{}", command, result),
-        Err(err) => println!("> {}\n {}", command, err),
+// fn run(redis: &mut Redis, command: &str) {
+//     match redis.execute(command) {
+//         Ok(result) => println!("> {}\n{}", command, result),
+//         Err(err) => println!("> {}\n {}", command, err),
+//     }
+// }
+
+fn handle_client_stream(redis: &mut Redis, mut stream: TcpStream) -> Result<String, DbError> {
+    let mut buffer = [0; 1024];
+    stream.write_all(b"Connected to Redis\n> ")?;
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => return Ok("Client disconnected".to_string()),
+            Ok(n) => {
+                println!("Read {} bytes", n);
+                stream.write_all(
+                    redis
+                        .execute_and_format(str::from_utf8(&buffer[..n])?)?
+                        .as_bytes(),
+                )?;
+            }
+            Err(e) => return Err(DbError::ConnectionError(e)),
+        }
     }
+}
+
+fn tcp_server(redis: &mut Redis) -> Result<String, DbError> {
+    let listener = TcpListener::bind("127.0.0.1:6767")?;
+
+    for stream in listener.incoming() {
+        println!("{}", handle_client_stream(redis, stream?)?);
+    }
+
+    Ok("Server stopped".to_string())
 }
 
 fn main() {
     let mut redis = Redis::new();
 
-    run(&mut redis, "SET name Razvan");
-    run(&mut redis, "SET varsta 18");
-    run(&mut redis, "GET name");
-    run(&mut redis, "DEL name");
-    run(&mut redis, "SET cine Razvan 2");
+    match tcp_server(&mut redis) {
+        Ok(s) => println!("{s}"),
+        Err(e) => println!("{e}"),
+    }
 
-    thread::sleep(Duration::from_millis(520));
-    run(&mut redis, "TTL cine");
+    // run(&mut redis, "SET name Razvan");
+    // run(&mut redis, "SET varsta 18");
+    // run(&mut redis, "GET name");
+    // run(&mut redis, "DEL name");
+    // run(&mut redis, "SET cine Razvan 2");
 
-    run(&mut redis, "GET_ALL");
-    run(&mut redis, "SET map [\"Salut\" ,\"Sunt\" ,\"Razvan\"]");
-    run(&mut redis, "GET_ALL");
-    run(&mut redis, "INCR varsta");
-    run(&mut redis, "LPUSH map Salut2");
-    run(&mut redis, "LPUSH varsta Salut");
-    run(&mut redis, "GET_ALL");
-    run(&mut redis, "SET varsta2 10 -1");
-    run(&mut redis, "GET_ALL");
+    // thread::sleep(Duration::from_millis(520));
+    // run(&mut redis, "TTL cine");
+
+    // run(&mut redis, "GET_ALL");
+    // run(&mut redis, "SET map [\"Salut\" ,\"Sunt\" ,\"Razvan\"]");
+    // run(&mut redis, "GET_ALL");
+    // run(&mut redis, "INCR varsta");
+    // run(&mut redis, "LPUSH map Salut2");
+    // run(&mut redis, "LPUSH varsta Salut");
+    // run(&mut redis, "GET_ALL");
+    // run(&mut redis, "SET varsta2 10 -1");
+    // run(&mut redis, "GET_ALL");
 }
