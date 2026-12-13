@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::io::{BufReader, BufRead, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::num::ParseFloatError;
 use std::str::Utf8Error;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 enum Ttl {
@@ -372,7 +374,10 @@ impl Redis {
     }
 }
 
-fn handle_client_stream(redis: &mut Redis, mut stream: TcpStream) -> Result<String, DbError> {
+fn handle_client_stream(
+    redis_mutex_pointer: Arc<Mutex<Redis>>,
+    mut stream: TcpStream,
+) -> Result<String, DbError> {
     let mut buffer = String::new();
     let mut stream_reader = BufReader::new(stream.try_clone()?);
 
@@ -386,9 +391,12 @@ fn handle_client_stream(redis: &mut Redis, mut stream: TcpStream) -> Result<Stri
             Ok(n) => {
                 println!("Read {} bytes", n);
 
-                let response = 
-                    redis.execute_and_format(&buffer)
-                    .unwrap_or_else(|e| format!("{e}\n> "));
+                let response = match redis_mutex_pointer.lock() {
+                    Ok(mut redis) => redis
+                        .execute_and_format(&buffer)
+                        .unwrap_or_else(|e| format!("{e}\n> ")),
+                    Err(e) => format!("{e}\n> "),
+                };
 
                 stream
                     .write_all(response.as_bytes())
@@ -401,26 +409,26 @@ fn handle_client_stream(redis: &mut Redis, mut stream: TcpStream) -> Result<Stri
     }
 }
 
-fn tcp_server(redis: &mut Redis) -> Result<String, DbError> {
+fn tcp_server(redis: Redis) -> Result<String, DbError> {
     let listener = TcpListener::bind("127.0.0.1:6767")?;
+    let redis_mutex_instance = Arc::new(Mutex::new(redis));
 
     for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => match handle_client_stream(redis, stream) {
+        let redis_mutex_pointer = Arc::clone(&redis_mutex_instance);
+        thread::spawn(move || match stream {
+            Ok(stream) => match handle_client_stream(redis_mutex_pointer, stream) {
                 Ok(msg) => println!("{msg}"),
                 Err(err) => eprintln!("Client session error: {err}"),
             },
             Err(err) => eprintln!("Failed to accept incoming connection: {err}"),
-        }
+        });
     }
 
     Ok("Server stopped".to_string())
 }
 
 fn main() {
-    let mut redis = Redis::new();
-
-    match tcp_server(&mut redis) {
+    match tcp_server(Redis::new()) {
         Ok(s) => println!("{s}"),
         Err(e) => println!("{e}"),
     }
