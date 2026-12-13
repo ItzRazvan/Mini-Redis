@@ -366,31 +366,32 @@ impl Redis {
     }
 }
 
-// fn run(redis: &mut Redis, command: &str) {
-//     match redis.execute(command) {
-//         Ok(result) => println!("> {}\n{}", command, result),
-//         Err(err) => println!("> {}\n {}", command, err),
-//     }
-// }
-
 fn handle_client_stream(redis: &mut Redis, mut stream: TcpStream) -> Result<String, DbError> {
     let mut buffer = [0; 1024];
-    stream.write_all(b"Connected to Redis\n> ")?;
+    stream
+        .write_all(b"Connected to Redis\n> ")
+        .map_err(DbError::ConnectionError)?;
+
     loop {
         match stream.read(&mut buffer) {
             Ok(0) => return Ok("Client disconnected".to_string()),
             Ok(n) => {
                 println!("Read {} bytes", n);
-                stream.write_all(
-                    redis
-                        .execute_and_format(str::from_utf8(&buffer[..n])?)?
-                        .as_bytes(),
-                )?;
+
+                let response = std::str::from_utf8(&buffer[..n])
+                    .map_err(DbError::InvalidByteSequence)
+                    .and_then(|input| redis.execute_and_format(input))
+                    .unwrap_or_else(|e| format!("{e}\n> "));
+
+                stream
+                    .write_all(format!("{response}").as_bytes())
+                    .map_err(DbError::ConnectionError)?;
             }
             Err(e) => return Err(DbError::ConnectionError(e)),
         }
     }
 }
+
 
 fn tcp_server(redis: &mut Redis) -> Result<String, DbError> {
     let listener = TcpListener::bind("127.0.0.1:6767")?;
@@ -409,23 +410,4 @@ fn main() {
         Ok(s) => println!("{s}"),
         Err(e) => println!("{e}"),
     }
-
-    // run(&mut redis, "SET name Razvan");
-    // run(&mut redis, "SET varsta 18");
-    // run(&mut redis, "GET name");
-    // run(&mut redis, "DEL name");
-    // run(&mut redis, "SET cine Razvan 2");
-
-    // thread::sleep(Duration::from_millis(520));
-    // run(&mut redis, "TTL cine");
-
-    // run(&mut redis, "GET_ALL");
-    // run(&mut redis, "SET map [\"Salut\" ,\"Sunt\" ,\"Razvan\"]");
-    // run(&mut redis, "GET_ALL");
-    // run(&mut redis, "INCR varsta");
-    // run(&mut redis, "LPUSH map Salut2");
-    // run(&mut redis, "LPUSH varsta Salut");
-    // run(&mut redis, "GET_ALL");
-    // run(&mut redis, "SET varsta2 10 -1");
-    // run(&mut redis, "GET_ALL");
 }
