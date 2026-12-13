@@ -384,7 +384,7 @@ fn handle_client_stream(redis: &mut Redis, mut stream: TcpStream) -> Result<Stri
                     .unwrap_or_else(|e| format!("{e}\n> "));
 
                 stream
-                    .write_all(format!("{response}").as_bytes())
+                    .write_all(response.as_bytes())
                     .map_err(DbError::ConnectionError)?;
             }
             Err(e) => return Err(DbError::ConnectionError(e)),
@@ -392,12 +392,17 @@ fn handle_client_stream(redis: &mut Redis, mut stream: TcpStream) -> Result<Stri
     }
 }
 
-
 fn tcp_server(redis: &mut Redis) -> Result<String, DbError> {
     let listener = TcpListener::bind("127.0.0.1:6767")?;
 
     for stream in listener.incoming() {
-        println!("{}", handle_client_stream(redis, stream?)?);
+        match stream {
+            Ok(stream) => match handle_client_stream(redis, stream) {
+                Ok(msg) => println!("{msg}"),
+                Err(err) => eprintln!("Client session error: {err}"),
+            },
+            Err(err) => eprintln!("Failed to accept incoming connection: {err}"),
+        }
     }
 
     Ok("Server stopped".to_string())
