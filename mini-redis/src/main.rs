@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::io::{Read, Write};
+use std::io::{BufReader, BufRead, Write};
 use std::net::{TcpListener, TcpStream};
 use std::num::ParseFloatError;
 use std::str::Utf8Error;
@@ -315,16 +315,22 @@ impl Redis {
 
             "GET" => match parts[1..] {
                 [key] => {
-                    let respone: String = self.get(key)?.value.to_string();
-                    if respone.is_empty() {
+                    let response: String = self.get(key)?.value.to_string();
+                    if response.is_empty() {
                         return Ok("(empty)".to_string());
                     }
-                    Ok(respone.to_string())
+                    Ok(response.to_string())
                 }
                 _ => Err(DbError::WrongArity),
             },
             "GET_ALL" => match parts[1..] {
-                [] => Ok(self.get_all().to_redis_string()),
+                [] => {
+                    let response = self.get_all().to_redis_string();
+                    if response.is_empty() {
+                        return Ok("(empty)".to_string());
+                    }
+                    Ok(response.to_string())
+                }
                 _ => Err(DbError::WrongArity),
             },
             "DEL" => match parts[1..] {
@@ -367,25 +373,28 @@ impl Redis {
 }
 
 fn handle_client_stream(redis: &mut Redis, mut stream: TcpStream) -> Result<String, DbError> {
-    let mut buffer = [0; 1024];
+    let mut buffer = String::new();
+    let mut stream_reader = BufReader::new(stream.try_clone()?);
+
     stream
         .write_all(b"Connected to Redis\n> ")
         .map_err(DbError::ConnectionError)?;
 
     loop {
-        match stream.read(&mut buffer) {
+        match stream_reader.read_line(&mut buffer) {
             Ok(0) => return Ok("Client disconnected".to_string()),
             Ok(n) => {
                 println!("Read {} bytes", n);
 
-                let response = std::str::from_utf8(&buffer[..n])
-                    .map_err(DbError::InvalidByteSequence)
-                    .and_then(|input| redis.execute_and_format(input))
+                let response = 
+                    redis.execute_and_format(&buffer)
                     .unwrap_or_else(|e| format!("{e}\n> "));
 
                 stream
                     .write_all(response.as_bytes())
                     .map_err(DbError::ConnectionError)?;
+
+                buffer.clear();
             }
             Err(e) => return Err(DbError::ConnectionError(e)),
         }
