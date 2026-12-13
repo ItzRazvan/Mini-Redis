@@ -5,7 +5,6 @@ use std::io;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::num::ParseFloatError;
-use std::str::Utf8Error;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,26 +32,18 @@ enum DbError {
     WrongArity,
     InvalidFloat(ParseFloatError),
     ConnectionError(io::Error),
-    InvalidByteSequence(Utf8Error),
 }
 
 impl Error for DbError {}
-
-impl From<ParseFloatError> for DbError {
-    fn from(err: ParseFloatError) -> Self {
-        DbError::InvalidFloat(err)
-    }
-}
 
 impl From<io::Error> for DbError {
     fn from(err: io::Error) -> Self {
         DbError::ConnectionError(err)
     }
 }
-
-impl From<Utf8Error> for DbError {
-    fn from(err: Utf8Error) -> Self {
-        DbError::InvalidByteSequence(err)
+impl From<ParseFloatError> for DbError {
+    fn from(err: ParseFloatError) -> Self {
+        DbError::InvalidFloat(err)
     }
 }
 
@@ -74,7 +65,6 @@ impl fmt::Display for DbError {
             DbError::WrongArity => write!(f, "ERR Wrong number of arguments"),
             DbError::InvalidFloat(e) => write!(f, "ERR Invalid float: {e}"),
             DbError::ConnectionError(e) => write!(f, "ERR Connection error: {e}"),
-            DbError::InvalidByteSequence(e) => write!(f, "ERR Invalide byte sequence: {e}"),
         }
     }
 }
@@ -395,7 +385,7 @@ fn handle_client_stream(
                     Ok(mut redis) => redis
                         .execute_and_format(&buffer)
                         .unwrap_or_else(|e| format!("{e}\n> ")),
-                    Err(e) => format!("{e}\n> "),
+                    Err(e) => format!("ERR Internal server lock error\n> "),
                 };
 
                 stream
