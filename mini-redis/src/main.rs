@@ -6,8 +6,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::num::ParseFloatError;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{thread, time};
 
 enum Ttl {
     Persistent,
@@ -205,7 +205,6 @@ impl Redis {
         value: T,
         expires_in: Option<f64>,
     ) -> Result<bool, DbError> {
-        self.delete_expired();
         Ok(self
             .db
             .insert(
@@ -237,7 +236,6 @@ impl Redis {
     }
 
     fn del(&mut self, key: &str) -> Result<bool, DbError> {
-        self.delete_expired();
         self.db.remove(key).map(|_| true).ok_or(DbError::Missing)
     }
 
@@ -246,7 +244,6 @@ impl Redis {
     }
 
     fn set_expire(&mut self, key: &str, expire_in: f64) -> Result<bool, DbError> {
-        self.delete_expired();
         let entry = self.db.get_mut(key).ok_or(DbError::Missing)?;
         entry.expires_at = Some(Instant::now() + Entry::deadline_from_f64(expire_in)?);
         Ok(true)
@@ -257,7 +254,6 @@ impl Redis {
     }
 
     fn incr(&mut self, key: &str) -> Result<i64, DbError> {
-        self.delete_expired();
         self.db
             .get_mut(key)
             .map_or(Err(DbError::Missing), |entry| match &mut entry.value {
@@ -270,7 +266,6 @@ impl Redis {
     }
 
     fn lpush(&mut self, key: &str, new_value: &str) -> Result<usize, DbError> {
-        self.delete_expired();
         self.db
             .get_mut(key)
             .map_or(Err(DbError::Missing), |entry| match &mut entry.value {
@@ -364,6 +359,21 @@ impl Redis {
     }
 }
 
+fn sweeper(redis_mutex_pointer: Arc<Mutex<Redis>>) {
+    loop {
+        let mut redis = match redis_mutex_pointer.lock() {
+            Ok(redis) => redis,
+            Err(poisoned) => {
+                eprintln!("Recovering poisoned Redis mutex");
+                poisoned.into_inner()
+            }
+        };
+        redis.delete_expired();
+        drop(redis);
+        thread::sleep(time::Duration::from_secs(1));
+    }
+}
+
 fn handle_client_stream(
     redis_mutex_pointer: Arc<Mutex<Redis>>,
     mut stream: TcpStream,
@@ -385,7 +395,7 @@ fn handle_client_stream(
                     Ok(mut redis) => redis
                         .execute_and_format(&buffer)
                         .unwrap_or_else(|e| format!("{e}\n> ")),
-                    Err(e) => format!("ERR Internal server lock error\n> "),
+                    Err(_) => "ERR Internal server lock error\n> ".to_string(),
                 };
 
                 stream
@@ -402,6 +412,9 @@ fn handle_client_stream(
 fn tcp_server(redis: Redis) -> Result<String, DbError> {
     let listener = TcpListener::bind("127.0.0.1:6767")?;
     let redis_mutex_instance = Arc::new(Mutex::new(redis));
+
+    let redis_mutex_sweeper = Arc::clone(&redis_mutex_instance);
+    thread::spawn(move || sweeper(redis_mutex_sweeper));
 
     for stream in listener.incoming() {
         let redis_mutex_pointer = Arc::clone(&redis_mutex_instance);
