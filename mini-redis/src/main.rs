@@ -3,11 +3,17 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::net::{TcpListener, TcpStream};
 use std::num::ParseFloatError;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{Receiver, Sender},
+};
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{thread, time};
 
 enum Ttl {
     Persistent,
@@ -277,6 +283,14 @@ impl Redis {
             })
     }
 
+    fn shutdown(&self) -> String {
+        format!(
+            "Redis shutdown summary:\n------------------------\nNumber of records:{}\n------------------------\nAll Records:\n{}\n------------------------",
+            self.len(),
+            self.get_all().to_redis_string()
+        )
+    }
+
     pub fn execute(&mut self, input: &str) -> Result<String, DbError> {
         let parts: Vec<&str> = input.split_whitespace().collect();
         if parts.is_empty() {
@@ -350,6 +364,10 @@ impl Redis {
                 [key, val] => Ok(self.lpush(key, val)?.to_string()),
                 _ => Err(DbError::WrongArity),
             },
+            "SHUTDOWN" => match parts[1..] {
+                [] => Ok(self.shutdown()),
+                _ => Err(DbError::WrongArity),
+            },
             _ => Err(DbError::UnknownCommand),
         }
     }
@@ -359,23 +377,38 @@ impl Redis {
     }
 }
 
-fn sweeper(redis_mutex_pointer: Arc<Mutex<Redis>>) {
-    loop {
-        let mut redis = match redis_mutex_pointer.lock() {
-            Ok(redis) => redis,
-            Err(poisoned) => {
-                eprintln!("Recovering poisoned Redis mutex");
-                poisoned.into_inner()
-            }
-        };
-        redis.delete_expired();
-        drop(redis);
-        thread::sleep(time::Duration::from_secs(1));
+impl Drop for Redis {
+    fn drop(&mut self) {
+        println!("Dropping Redis");
     }
+}
+
+fn sweep_loop(redis_mutex_pointer: Arc<Mutex<Redis>>, rx: Receiver<()>) {
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                sweep(&redis_mutex_pointer);
+            }
+        }
+    }
+}
+
+fn sweep(redis_mutex_pointer: &Arc<Mutex<Redis>>) {
+    let mut redis = match redis_mutex_pointer.lock() {
+        Ok(redis) => redis,
+        Err(poisoned) => {
+            eprintln!("Recovering poisoned Redis mutex");
+            poisoned.into_inner()
+        }
+    };
+    redis.delete_expired();
 }
 
 fn handle_client_stream(
     redis_mutex_pointer: Arc<Mutex<Redis>>,
+    stop_redis: Arc<AtomicBool>,
+    tx: Sender<()>,
     mut stream: TcpStream,
 ) -> Result<String, DbError> {
     let mut buffer = String::new();
@@ -385,7 +418,7 @@ fn handle_client_stream(
         .write_all(b"Connected to Redis\n> ")
         .map_err(DbError::ConnectionError)?;
 
-    loop {
+    while !stop_redis.load(Ordering::Acquire) {
         match stream_reader.read_line(&mut buffer) {
             Ok(0) => return Ok("Client disconnected".to_string()),
             Ok(n) => {
@@ -402,30 +435,59 @@ fn handle_client_stream(
                     .write_all(response.as_bytes())
                     .map_err(DbError::ConnectionError)?;
 
+                if response.starts_with("Redis shutdown summary:") {
+                    stop_redis.store(true, Ordering::Release);
+                    let _ = tx.send(());
+                    break;
+                }
+
                 buffer.clear();
             }
             Err(e) => return Err(DbError::ConnectionError(e)),
         }
     }
+
+    let _ = stream.shutdown(Shutdown::Both);
+    Ok("Stream stopped".to_string())
 }
 
 fn tcp_server(redis: Redis) -> Result<String, DbError> {
     let listener = TcpListener::bind("127.0.0.1:6767")?;
-    let redis_mutex_instance = Arc::new(Mutex::new(redis));
+    listener.set_nonblocking(true)?;
 
+    let redis_mutex_instance = Arc::new(Mutex::new(redis));
+    let stop_redis_instance = Arc::new(AtomicBool::new(false));
+
+    let (tx, rx) = mpsc::channel();
     let redis_mutex_sweeper = Arc::clone(&redis_mutex_instance);
-    thread::spawn(move || sweeper(redis_mutex_sweeper));
+    let sweeper_handle = thread::spawn(move || sweep_loop(redis_mutex_sweeper, rx));
 
     for stream in listener.incoming() {
+        if stop_redis_instance.load(Ordering::Acquire) {
+            break;
+        }
         let redis_mutex_pointer = Arc::clone(&redis_mutex_instance);
-        thread::spawn(move || match stream {
-            Ok(stream) => match handle_client_stream(redis_mutex_pointer, stream) {
-                Ok(msg) => println!("{msg}"),
-                Err(err) => eprintln!("Client session error: {err}"),
-            },
+        let stop_redis = Arc::clone(&stop_redis_instance);
+        let tx_clone = tx.clone();
+        match stream {
+            Ok(stream) => {
+                let _ = stream.set_nonblocking(false);
+                thread::spawn(move || {
+                    match handle_client_stream(redis_mutex_pointer, stop_redis, tx_clone, stream) {
+                        Ok(msg) => println!("{msg}"),
+                        Err(err) => eprintln!("Client session error: {err}"),
+                    }
+                });
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
             Err(err) => eprintln!("Failed to accept incoming connection: {err}"),
-        });
+        }
     }
+
+    let _ = tx.send(());
+    let _ = sweeper_handle.join();
 
     Ok("Server stopped".to_string())
 }
