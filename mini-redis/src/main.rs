@@ -453,7 +453,6 @@ fn handle_client_stream(
 
 fn tcp_server(redis: Redis) -> Result<String, DbError> {
     let listener = TcpListener::bind("127.0.0.1:6767")?;
-    listener.set_nonblocking(true)?;
 
     let redis_mutex_instance = Arc::new(Mutex::new(redis));
     let stop_redis_instance = Arc::new(AtomicBool::new(false));
@@ -471,16 +470,12 @@ fn tcp_server(redis: Redis) -> Result<String, DbError> {
         let tx_clone = tx.clone();
         match stream {
             Ok(stream) => {
-                let _ = stream.set_nonblocking(false);
                 thread::spawn(move || {
                     match handle_client_stream(redis_mutex_pointer, stop_redis, tx_clone, stream) {
                         Ok(msg) => println!("{msg}"),
                         Err(err) => eprintln!("Client session error: {err}"),
                     }
                 });
-            }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
             }
             Err(err) => eprintln!("Failed to accept incoming connection: {err}"),
         }
