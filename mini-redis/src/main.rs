@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, SocketAddr};
 use std::num::ParseFloatError;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{
@@ -271,16 +271,19 @@ impl Redis {
             })
     }
 
-    fn lpush(&mut self, key: &str, new_value: &str) -> Result<usize, DbError> {
-        self.db
-            .get_mut(key)
-            .map_or(Err(DbError::Missing), |entry| match &mut entry.value {
+    fn lpush(&mut self, key: &str, new_values: Vec<String>) -> Result<usize, DbError> {
+        match self.db.get_mut(key) {
+            Some(entry) => match &mut entry.value {
                 Value::List(value) => {
-                    value.insert(0, new_value.to_string());
+                    for new_value in new_values {
+                        value.insert(0, new_value);
+                    }
                     Ok(value.len())
                 }
                 _ => Err(DbError::WrongType),
-            })
+            },
+            None => Err(DbError::Missing),
+        }
     }
 
     fn shutdown(&self) -> String {
@@ -299,7 +302,7 @@ impl Redis {
         let cmd = parts[0].to_ascii_uppercase();
         match cmd.as_str() {
             "SET" => match parts.as_slice() {
-                [_, key, middle @ .., ttl] if !middle.is_empty() && ttl.parse::<f64>().is_ok() => {
+                [_, key, middle @ .., ttl] if !middle.is_empty() || ttl.parse::<f64>().is_ok() => {
                     self.set(
                         key,
                         Value::parse(&middle.join(" ")),
@@ -317,9 +320,6 @@ impl Redis {
             "GET" => match parts[1..] {
                 [key] => {
                     let response: String = self.get(key)?.value.to_string();
-                    if response.is_empty() {
-                        return Ok("(empty)".to_string());
-                    }
                     Ok(response.to_string())
                 }
                 _ => Err(DbError::WrongArity),
@@ -360,8 +360,12 @@ impl Redis {
                 [key] => Ok(self.incr(key)?.to_string()),
                 _ => Err(DbError::WrongArity),
             },
-            "LPUSH" => match parts[1..] {
-                [key, val] => Ok(self.lpush(key, val)?.to_string()),
+            "LPUSH" => match parts.as_slice() {
+                [_, key, values @ ..] if !values.is_empty() => {
+                    let new_values: Vec<String> =
+                        values.iter().map(|value| value.to_string()).collect();
+                    Ok(self.lpush(key, new_values)?.to_string())
+                }
                 _ => Err(DbError::WrongArity),
             },
             "SHUTDOWN" => match parts[1..] {
@@ -410,6 +414,7 @@ fn handle_client_stream(
     stop_redis: Arc<AtomicBool>,
     tx: Sender<()>,
     mut stream: TcpStream,
+    addr: SocketAddr,
 ) -> Result<String, DbError> {
     let mut buffer = String::new();
     let mut stream_reader = BufReader::new(stream.try_clone()?);
@@ -437,6 +442,7 @@ fn handle_client_stream(
 
                 if response.starts_with("Redis shutdown summary:") {
                     stop_redis.store(true, Ordering::Release);
+                    let _ = TcpStream::connect(addr);
                     let _ = tx.send(());
                     break;
                 }
@@ -453,6 +459,7 @@ fn handle_client_stream(
 
 fn tcp_server(redis: Redis) -> Result<String, DbError> {
     let listener = TcpListener::bind("127.0.0.1:6767")?;
+    let addr = listener.local_addr()?;
 
     let redis_mutex_instance = Arc::new(Mutex::new(redis));
     let stop_redis_instance = Arc::new(AtomicBool::new(false));
@@ -465,13 +472,19 @@ fn tcp_server(redis: Redis) -> Result<String, DbError> {
         if stop_redis_instance.load(Ordering::Acquire) {
             break;
         }
-        let redis_mutex_pointer = Arc::clone(&redis_mutex_instance);
-        let stop_redis = Arc::clone(&stop_redis_instance);
-        let tx_clone = tx.clone();
         match stream {
             Ok(stream) => {
+                let redis_mutex_pointer = Arc::clone(&redis_mutex_instance);
+                let stop_redis = Arc::clone(&stop_redis_instance);
+                let tx_clone = tx.clone();
                 thread::spawn(move || {
-                    match handle_client_stream(redis_mutex_pointer, stop_redis, tx_clone, stream) {
+                    match handle_client_stream(
+                        redis_mutex_pointer,
+                        stop_redis,
+                        tx_clone,
+                        stream,
+                        addr,
+                    ) {
                         Ok(msg) => println!("{msg}"),
                         Err(err) => eprintln!("Client session error: {err}"),
                     }
