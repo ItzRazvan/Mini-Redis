@@ -243,13 +243,12 @@ impl Redis {
         }
         let cmd = parts[0].to_ascii_uppercase();
         match cmd.as_str() {
-            "SET" => match parts.as_slice() {
-                [_, key, middle @ .., ttl] if !middle.is_empty() && ttl.parse::<f64>().is_ok() => {
-                    self.set(
-                        key,
-                        Value::parse(&middle.join(" ")),
-                        Some(ttl.parse::<f64>()?),
-                    )?;
+           "SET" => match parts.as_slice() {
+                [_, key, middle @ .., flag, ttl]
+                    if !middle.is_empty() && flag.eq_ignore_ascii_case("EX") =>
+                {
+                    let secs = ttl.parse::<f64>()?;
+                    self.set(key, Value::parse(&middle.join(" ")), Some(secs))?;
                     Ok("Ok".to_string())
                 }
                 [_, key, rest @ ..] if !rest.is_empty() => {
